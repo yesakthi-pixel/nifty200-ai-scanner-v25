@@ -312,4 +312,3 @@ def scan_universe(stock_data: dict) -> pd.DataFrame:
         except Exception as exc:
             rows.append({"Symbol": symbol, "Signal": "ERROR", "Reason": str(exc)})
     return pd.DataFrame(rows)
-      
