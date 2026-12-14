@@ -4,55 +4,135 @@ import numpy as np
 
 
 # ==========================================
-# NIFTY 200 AI SCANNER V2.6
-# BREAKOUT + RETEST + FVG ENGINE
+# NIFTY 200 SCANNER V3.0
+# EMA + VWAP + RSI + VOLUME
+# ==========================================
+
+VOLUME_MULTIPLIER = 1.5
+RSI_PERIOD = 14
+VOLUME_LOOKBACK = 20
+
+
+# ==========================================
+# INDICATOR CALCULATION
 # ==========================================
 
 def calculate_indicators(df):
 
     data = df.copy()
 
+    if isinstance(data.columns, pd.MultiIndex):
+        data.columns = data.columns.get_level_values(0)
+
     data.columns = [
-        str(c).title() for c in data.columns
+        str(c).strip().title()
+        for c in data.columns
     ]
 
-    required = ["Open", "High", "Low", "Close", "Volume"]
+    required = [
+        "Open", "High", "Low",
+        "Close", "Volume"
+    ]
 
     if not all(c in data.columns for c in required):
         return pd.DataFrame()
 
+    for col in required:
+        data[col] = pd.to_numeric(
+            data[col], errors="coerce"
+        )
+
     data = data.dropna(subset=required)
+    data = data.sort_index()
 
-    data["EMA9"] = data["Close"].ewm(span=9).mean()
-    data["EMA21"] = data["Close"].ewm(span=21).mean()
+    if len(data) < 30:
+        return pd.DataFrame()
 
+    # EMA 9
+    data["EMA9"] = data["Close"].ewm(
+        span=9,
+        adjust=False
+    ).mean()
+
+    # EMA 21
+    data["EMA21"] = data["Close"].ewm(
+        span=21,
+        adjust=False
+    ).mean()
+
+    # RSI 14
     delta = data["Close"].diff()
 
     gain = delta.clip(lower=0)
     loss = -delta.clip(upper=0)
 
-    avg_gain = gain.ewm(alpha=1/14, adjust=False).mean()
-    avg_loss = loss.ewm(alpha=1/14, adjust=False).mean()
+    avg_gain = gain.ewm(
+        alpha=1 / RSI_PERIOD,
+        adjust=False,
+        min_periods=RSI_PERIOD
+    ).mean()
+
+    avg_loss = loss.ewm(
+        alpha=1 / RSI_PERIOD,
+        adjust=False,
+        min_periods=RSI_PERIOD
+    ).mean()
 
     rs = avg_gain / avg_loss.replace(0, np.nan)
 
     data["RSI"] = 100 - (100 / (1 + rs))
 
-    typical = (
+    data.loc[
+        (avg_loss == 0) & (avg_gain > 0),
+        "RSI"
+    ] = 100
+
+    data.loc[
+        (avg_gain == 0) & (avg_loss > 0),
+        "RSI"
+    ] = 0
+
+    data.loc[
+        (avg_gain == 0) & (avg_loss == 0),
+        "RSI"
+    ] = 50
+
+    # SESSION VWAP
+    typical_price = (
         data["High"] +
         data["Low"] +
         data["Close"]
     ) / 3
 
-    cumulative_volume = data["Volume"].cumsum()
+    if not isinstance(data.index, pd.DatetimeIndex):
+        return pd.DataFrame()
 
-    data["VWAP"] = (
-        (typical * data["Volume"]).cumsum()
-        / cumulative_volume.replace(0, np.nan)
+    session = pd.Series(
+        data.index.date,
+        index=data.index
     )
 
+    price_volume = typical_price * data["Volume"]
+
+    cumulative_pv = price_volume.groupby(
+        session
+    ).cumsum()
+
+    cumulative_volume = data["Volume"].groupby(
+        session
+    ).cumsum()
+
+    data["VWAP"] = (
+        cumulative_pv /
+        cumulative_volume.replace(0, np.nan)
+    )
+
+    # Previous 20 candles average volume
     data["AVG_VOLUME"] = (
-        data["Volume"].rolling(20).mean()
+        data["Volume"]
+        .shift(1)
+        .rolling(VOLUME_LOOKBACK)
+        .mean()
     )
 
     data["REL_VOLUME"] = (
@@ -63,111 +143,121 @@ def calculate_indicators(df):
     return data
 
 
-def detect_fvg(data):
-
-    data["BULLISH_FVG"] = False
-    data["BEARISH_FVG"] = False
-
-    if len(data) < 3:
-        return data
-
-    for i in range(2, len(data)):
-
-        # Bullish FVG
-        if data["Low"].iloc[i] > data["High"].iloc[i-2]:
-            data.loc[data.index[i], "BULLISH_FVG"] = True
-
-        # Bearish FVG
-        if data["High"].iloc[i] < data["Low"].iloc[i-2]:
-            data.loc[data.index[i], "BEARISH_FVG"] = True
-
-    return data
-
+# ==========================================
+# SIGNAL ENGINE
+# ==========================================
 
 def scan_reversal(df):
 
     data = calculate_indicators(df)
 
-    if len(data) < 30:
+    if data.empty or len(data) < 30:
         return None
 
-    data = detect_fvg(data)
-
-    last = data.iloc[-1]
-
+    current = data.iloc[-1]
     previous = data.iloc[-2]
 
-    resistance = data["High"].iloc[-21:-1].max()
-    support = data["Low"].iloc[-21:-1].min()
+    required_values = [
+        current["Close"],
+        current["EMA9"],
+        current["EMA21"],
+        current["VWAP"],
+        current["RSI"],
+        current["REL_VOLUME"],
+        previous["EMA9"],
+        previous["EMA21"]
+    ]
 
-    bullish_breakout = (
-        last["Close"] > resistance
+    if not np.isfinite(required_values).all():
+        return None
+
+    # EMA CROSSOVER
+    bullish_cross = (
+        previous["EMA9"] <= previous["EMA21"]
+        and current["EMA9"] > current["EMA21"]
     )
 
-    bearish_breakout = (
-        last["Close"] < support
+    bearish_cross = (
+        previous["EMA9"] >= previous["EMA21"]
+        and current["EMA9"] < current["EMA21"]
     )
 
-    bullish_retest = (
-        last["Low"] <= resistance * 1.0025
-        and last["Close"] > resistance
+    # VWAP
+    bullish_vwap = (
+        current["Close"] > current["VWAP"]
     )
 
-    bearish_retest = (
-        last["High"] >= support * 0.9975
-        and last["Close"] < support
+    bearish_vwap = (
+        current["Close"] < current["VWAP"]
     )
 
-    bullish_trend = (
-        last["EMA9"] > last["EMA21"]
-        and last["Close"] > last["VWAP"]
-    )
+    # RSI
+    bullish_rsi = current["RSI"] > 50
+    bearish_rsi = current["RSI"] < 50
 
-    bearish_trend = (
-        last["EMA9"] < last["EMA21"]
-        and last["Close"] < last["VWAP"]
-    )
-
+    # VOLUME
     volume_confirm = (
-        pd.notna(last["REL_VOLUME"])
-        and last["REL_VOLUME"] >= 1.5
+        current["REL_VOLUME"] >= VOLUME_MULTIPLIER
     )
 
-    bullish_score = sum([
-        bullish_trend,
-        bullish_breakout,
-        bullish_retest,
-        volume_confirm,
-        last["RSI"] > 50,
-        last["BULLISH_FVG"]
-    ])
+    # BUY CONDITIONS
+    buy_conditions = [
+        bullish_cross,
+        bullish_vwap,
+        bullish_rsi,
+        volume_confirm
+    ]
 
-    bearish_score = sum([
-        bearish_trend,
-        bearish_breakout,
-        bearish_retest,
-        volume_confirm,
-        last["RSI"] < 50,
-        last["BEARISH_FVG"]
-    ])
+    # SELL CONDITIONS
+    sell_conditions = [
+        bearish_cross,
+        bearish_vwap,
+        bearish_rsi,
+        volume_confirm
+    ]
 
     signal = "WAIT"
 
-    if bullish_score >= 4:
+    if all(buy_conditions):
         signal = "BUY"
 
-    elif bearish_score >= 4:
+    elif all(sell_conditions):
         signal = "SELL"
 
     return {
-        "Price": round(float(last["Close"]), 2),
-        "RSI": round(float(last["RSI"]), 2),
-        "EMA9": round(float(last["EMA9"]), 2),
-        "EMA21": round(float(last["EMA21"]), 2),
-        "VWAP": round(float(last["VWAP"]), 2),
-        "Rel_Volume": round(float(last["REL_VOLUME"]), 2),
-        "Bullish_Score": bullish_score,
-        "Bearish_Score": bearish_score,
+
+        "Price": round(float(current["Close"]), 2),
+
+        "EMA9": round(float(current["EMA9"]), 2),
+
+        "EMA21": round(float(current["EMA21"]), 2),
+
+        "VWAP": round(float(current["VWAP"]), 2),
+
+        "RSI": round(float(current["RSI"]), 2),
+
+        "Rel_Volume": round(
+            float(current["REL_VOLUME"]), 2
+        ),
+
+        "EMA_Cross": (
+            "BULLISH" if bullish_cross
+            else "BEARISH" if bearish_cross
+            else "NONE"
+        ),
+
+        "VWAP_Status": (
+            "ABOVE" if bullish_vwap
+            else "BELOW" if bearish_vwap
+            else "AT VWAP"
+        ),
+
+        "Volume_Confirm": volume_confirm,
+
+        "Bullish_Score": sum(buy_conditions),
+
+        "Bearish_Score": sum(sell_conditions),
+
         "Signal": signal
-      }
-  
+    }
+    
