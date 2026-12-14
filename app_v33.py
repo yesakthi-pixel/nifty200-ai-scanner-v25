@@ -2,11 +2,7 @@
 import streamlit as st
 import pandas as pd
 import requests
-import re
-import io
-import zipfile
 
-from urllib.parse import urljoin
 from io import StringIO
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -14,34 +10,24 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from scanner_engine import scan_stock
 
+from nse_auto_engine import (
+    fetch_latest_nse_bhavcopy,
+    filter_nifty200,
+    normalize_bhavcopy,
+    compare_nse_yahoo
+)
 
-# ==================================================
-# V3.3 CONFIG
-# ==================================================
+
+# ==========================================
+# NIFTY 200 AI SCANNER V3.3
+# ==========================================
 
 IST = ZoneInfo("Asia/Kolkata")
-
-NSE_REPORT_URL = "https://www.nseindia.com/all-reports"
 
 NIFTY200_URL = (
     "https://www.niftyindices.com/IndexConstituent/"
     "ind_nifty200list.csv"
 )
-
-HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"
-    ),
-    "Accept": "*/*",
-    "Accept-Language": "en-US,en;q=0.9",
-    "Referer": "https://www.nseindia.com/"
-}
-
-
-# ==================================================
-# PAGE CONFIG
-# ==================================================
 
 st.set_page_config(
     page_title="NIFTY 200 AI SCANNER V3.3",
@@ -52,20 +38,20 @@ st.set_page_config(
 st.title("📈 NIFTY 200 AI SCANNER V3.3")
 
 st.caption(
-    "NSE AUTO DATA | YAHOO 5M | EMA 9/21 | VWAP | "
-    "RSI | RELATIVE VOLUME | DATA VALIDATION"
+    "3M/5M Scanner Engine | Yahoo Finance | "
+    "NSE Auto Bhavcopy | Data Reference Validation"
 )
 
 st.info(
-    "Yahoo Finance: Intraday data. "
-    "NSE Bhavcopy: Official daily reference data. "
-    "Neither source is assumed to be guaranteed live."
+    "Yahoo Finance provides intraday data. "
+    "NSE Bhavcopy provides official daily reference data. "
+    "Neither source guarantees real-time intraday prices."
 )
 
 
-# ==================================================
-# NIFTY 200 STOCK LOADER
-# ==================================================
+# ==========================================
+# LOAD NIFTY 200 SYMBOLS
+# ==========================================
 
 @st.cache_data(ttl=86400, show_spinner=False)
 def load_symbols():
@@ -82,16 +68,21 @@ def load_symbols():
         StringIO(response.text)
     )
 
-    col = next(
-        (c for c in data.columns if "symbol" in c.lower()),
+    symbol_col = next(
+        (
+            col for col in data.columns
+            if "symbol" in col.lower()
+        ),
         None
     )
 
-    if col is None:
-        raise ValueError("NIFTY 200 Symbol column missing")
+    if symbol_col is None:
+        raise ValueError(
+            "NIFTY 200 Symbol column not found"
+        )
 
     return (
-        data[col]
+        data[symbol_col]
         .dropna()
         .astype(str)
         .str.strip()
@@ -100,377 +91,9 @@ def load_symbols():
     )
 
 
-# ==================================================
-# NSE SESSION
-# ==================================================
-
-def create_nse_session():
-
-    session = requests.Session()
-    session.headers.update(HEADERS)
-
-    session.get(
-        "https://www.nseindia.com/",
-        timeout=20
-    )
-
-    return session
-
-
-# ==================================================
-# FIND OFFICIAL NSE BHAVCOPY
-# ==================================================
-
-def discover_nse_bhavcopy(session):
-
-    response = session.get(
-        NSE_REPORT_URL,
-        timeout=30
-    )
-
-    response.raise_for_status()
-
-    html = response.text
-
-    # Find official CM UDiFF ZIP link
-    matches = re.findall(
-        r"""href\s*=\s*["']([^"']*BhavCopy_NSE_CM_[^"']*\.csv\.zip[^"']*)["']""",
-        html,
-        flags=re.IGNORECASE
-    )
-
-    if not matches:
-
-        # Some report page versions expose the filename
-        # without a directly visible href.
-        matches = re.findall(
-            r"""["']([^"']*BhavCopy_NSE_CM_[^"']*\.csv\.zip)["']""",
-            html,
-            flags=re.IGNORECASE
-        )
-
-    if not matches:
-
-        raise RuntimeError(
-            "NSE Bhavcopy link not found in report page. "
-            "Use manual CSV upload fallback."
-        )
-
-    url = urljoin(
-        NSE_REPORT_URL,
-        matches[0]
-    )
-
-    if not url.startswith("https://"):
-        raise ValueError("Invalid NSE download URL")
-
-    return url
-
-
-# ==================================================
-# DOWNLOAD NSE ZIP
-# ==================================================
-
-def download_nse_zip(session, url):
-
-    response = session.get(
-        url,
-        timeout=45
-    )
-
-    response.raise_for_status()
-
-    content = response.content
-
-    if not zipfile.is_zipfile(io.BytesIO(content)):
-
-        raise ValueError(
-            "NSE response is not a valid ZIP file"
-        )
-
-    return content
-
-
-# ==================================================
-# READ ZIP CSV
-# ==================================================
-
-def read_nse_zip(content):
-
-    with zipfile.ZipFile(
-        io.BytesIO(content)
-    ) as archive:
-
-        files = [
-            f for f in archive.namelist()
-            if f.lower().endswith(".csv")
-        ]
-
-        if not files:
-            raise ValueError("CSV not found inside ZIP")
-
-        with archive.open(files[0]) as file:
-
-            df = pd.read_csv(
-                file,
-                low_memory=False
-            )
-
-    df.columns = [
-        str(c).strip().upper()
-        for c in df.columns
-    ]
-
-    return df
-
-
-# ==================================================
-# NORMALIZE NSE UDIFF
-# ==================================================
-
-def normalize_nse_data(df):
-
-    aliases = {
-
-        "SYMBOL": [
-            "TCKRSYMB",
-            "TCKR_SYMB",
-            "SYMBOL"
-        ],
-
-        "SERIES": [
-            "SCTYSRS",
-            "SCTY_SRS",
-            "SERIES"
-        ],
-
-        "OPEN": [
-            "OPNPRIC",
-            "OPN_PRC",
-            "OPEN"
-        ],
-
-        "HIGH": [
-            "HGPRIC",
-            "HGHPRIC",
-            "HGH_PRC",
-            "HIGH"
-        ],
-
-        "LOW": [
-            "LWPRIC",
-            "LOWPRIC",
-            "LW_PRC",
-            "LOW"
-        ],
-
-        "CLOSE": [
-            "CLSPRIC",
-            "CLS_PRC",
-            "CLOSE"
-        ],
-
-        "VOLUME": [
-            "TTLTRADGVOL",
-            "TTL_TRADG_VOL",
-            "TOTTRDQTY",
-            "TTL_TRD_QNTY",
-            "VOLUME"
-        ],
-
-        "DATE": [
-            "TRDDT",
-            "TRD_DT",
-            "TRADDT",
-            "TRADINGDATE",
-            "TRADE_DATE"
-        ]
-    }
-
-    rename = {}
-
-    for standard, options in aliases.items():
-
-        for option in options:
-
-            if option in df.columns:
-                rename[option] = standard
-                break
-
-    df = df.rename(columns=rename)
-
-    if "SYMBOL" not in df.columns:
-        raise ValueError("NSE Symbol column missing")
-
-    if "CLOSE" not in df.columns:
-        raise ValueError("NSE Close column missing")
-
-    if "SERIES" in df.columns:
-
-        df["SERIES"] = (
-            df["SERIES"]
-            .astype(str)
-            .str.strip()
-            .str.upper()
-        )
-
-        df = df[
-            df["SERIES"] == "EQ"
-        ].copy()
-
-    for col in ["OPEN", "HIGH", "LOW", "CLOSE", "VOLUME"]:
-
-        if col in df.columns:
-
-            df[col] = pd.to_numeric(
-                df[col],
-                errors="coerce"
-            )
-
-    if "DATE" in df.columns:
-
-        df["DATE"] = pd.to_datetime(
-            df["DATE"],
-            errors="coerce",
-            dayfirst=True
-        )
-
-    df["SYMBOL"] = (
-        df["SYMBOL"]
-        .astype(str)
-        .str.strip()
-        .str.upper()
-    )
-
-    return df.dropna(
-        subset=["CLOSE"]
-    )
-
-
-# ==================================================
-# NSE AUTO FETCH
-# ==================================================
-
-def fetch_nse_data():
-
-    session = create_nse_session()
-
-    url = discover_nse_bhavcopy(
-        session
-    )
-
-    zip_content = download_nse_zip(
-        session,
-        url
-    )
-
-    raw = read_nse_zip(
-        zip_content
-    )
-
-    df = normalize_nse_data(raw)
-
-    if df.empty:
-        raise ValueError("NSE data is empty")
-
-    df = df.drop_duplicates(
-        subset=["SYMBOL"],
-        keep="last"
-    )
-
-    return df, url
-
-
-# ==================================================
-# MANUAL NSE CSV LOADER
-# ==================================================
-
-def load_manual_nse(file):
-
-    raw = pd.read_csv(file)
-
-    return normalize_nse_data(raw)
-
-
-# ==================================================
-# NIFTY 200 NSE FILTER
-# ==================================================
-
-def filter_nse_stocks(nse_df, symbols):
-
-    symbol_set = {
-        str(s).replace(".NS", "").strip().upper()
-        for s in symbols
-    }
-
-    result = nse_df[
-        nse_df["SYMBOL"].isin(symbol_set)
-    ].copy()
-
-    rename = {
-        "SYMBOL": "Stock",
-        "CLOSE": "NSE Close",
-        "OPEN": "NSE Open",
-        "HIGH": "NSE High",
-        "LOW": "NSE Low",
-        "VOLUME": "NSE Volume",
-        "DATE": "NSE Date"
-    }
-
-    result = result.rename(
-        columns=rename
-    )
-
-    return result.reset_index(drop=True)
-
-
-# ==================================================
-# YAHOO VS NSE DAILY REFERENCE
-# ==================================================
-
-def compare_yahoo_nse(yahoo_df, nse_df):
-
-    yahoo = yahoo_df.copy()
-    nse = nse_df.copy()
-
-    yahoo["Stock"] = (
-        yahoo["Stock"]
-        .astype(str)
-        .str.replace(".NS", "", regex=False)
-        .str.strip()
-        .str.upper()
-    )
-
-    result = yahoo.merge(
-        nse,
-        on="Stock",
-        how="left"
-    )
-
-    result["NSE Match"] = (
-        result["NSE Close"].notna()
-    )
-
-    result["Daily Close Difference %"] = (
-        (
-            result["Price"] - result["NSE Close"]
-        )
-        / result["NSE Close"].replace(0, float("nan"))
-    ) * 100
-
-    result["Reference Status"] = "UNMATCHED"
-
-    result.loc[
-        result["NSE Match"],
-        "Reference Status"
-    ] = "NSE REFERENCE AVAILABLE"
-
-    return result
-
-
-# ==================================================
-# CURRENT TIME
-# ==================================================
+# ==========================================
+# CURRENT IST TIME
+# ==========================================
 
 st.divider()
 
@@ -482,9 +105,9 @@ st.write(
 )
 
 
-# ==================================================
+# ==========================================
 # SCANNER CONTROL
-# ==================================================
+# ==========================================
 
 st.header("🔍 NIFTY 200 SCANNER")
 
@@ -501,7 +124,6 @@ if st.button(
         results = []
 
         progress = st.progress(0)
-
         status = st.empty()
 
         with ThreadPoolExecutor(
@@ -509,8 +131,8 @@ if st.button(
         ) as executor:
 
             futures = {
-                executor.submit(scan_stock, s): s
-                for s in symbols
+                executor.submit(scan_stock, symbol): symbol
+                for symbol in symbols
             }
 
             for i, future in enumerate(
@@ -521,16 +143,26 @@ if st.button(
                 symbol = futures[future]
 
                 try:
+
                     result = future.result()
 
-                except Exception as e:
+                    if not isinstance(result, dict):
+                        result = {
+                            "Stock": symbol,
+                            "Signal": "WAIT",
+                            "Reason": "Invalid scanner result"
+                        }
+
+                    result.setdefault("Stock", symbol)
+
+                except Exception as error:
 
                     result = {
                         "Stock": symbol,
                         "Signal": "WAIT",
                         "Original Signal": "WAIT",
                         "Data Status": "STALE",
-                        "Reason": str(e)[:150]
+                        "Reason": str(error)[:150]
                     }
 
                 results.append(result)
@@ -545,13 +177,16 @@ if st.button(
 
         df = pd.DataFrame(results)
 
-        for col, default in {
+        defaults = {
+            "Stock": "",
             "Signal": "WAIT",
             "Original Signal": "WAIT",
             "Data Status": "STALE",
             "BUY Score": 0,
             "SELL Score": 0
-        }.items():
+        }
+
+        for col, default in defaults.items():
 
             if col not in df.columns:
                 df[col] = default
@@ -559,19 +194,19 @@ if st.button(
         st.session_state["v33_results"] = df
 
         status.success(
-            f"Completed: {len(df)} stocks"
+            f"Scan completed: {len(df)} stocks"
         )
 
-    except Exception as e:
+    except Exception as error:
 
         st.error(
-            f"Scanner Error: {e}"
+            f"Scanner Error: {error}"
         )
 
 
-# ==================================================
+# ==========================================
 # SCANNER RESULTS
-# ==================================================
+# ==========================================
 
 if "v33_results" in st.session_state:
 
@@ -585,17 +220,29 @@ if "v33_results" in st.session_state:
 
     total = len(df)
 
-    buy = int((df["Signal"] == "BUY").sum())
+    buy = int(
+        (df["Signal"] == "BUY").sum()
+    )
 
-    sell = int((df["Signal"] == "SELL").sum())
+    sell = int(
+        (df["Signal"] == "SELL").sum()
+    )
 
-    wait = int((df["Signal"] == "WAIT").sum())
+    wait = int(
+        (df["Signal"] == "WAIT").sum()
+    )
 
-    fresh = int((df["Data Status"] == "FRESH").sum())
+    fresh = int(
+        (df["Data Status"] == "FRESH").sum()
+    )
 
-    delayed = int((df["Data Status"] == "DELAYED").sum())
+    delayed = int(
+        (df["Data Status"] == "DELAYED").sum()
+    )
 
-    stale = int((df["Data Status"] == "STALE").sum())
+    stale = int(
+        (df["Data Status"] == "STALE").sum()
+    )
 
     a, b, c = st.columns(3)
 
@@ -610,7 +257,8 @@ if "v33_results" in st.session_state:
     f.metric("STALE", stale)
 
     st.caption(
-        f"DELAYED DATA: {delayed}"
+        f"DELAYED DATA: {delayed} | "
+        f"WAIT: {wait}"
     )
 
     st.subheader("📋 STOCK RESULTS")
@@ -622,17 +270,19 @@ if "v33_results" in st.session_state:
     )
 
     st.download_button(
-        "⬇️ DOWNLOAD V3.3 SCANNER CSV",
-        df.to_csv(index=False).encode("utf-8-sig"),
+        "⬇️ DOWNLOAD SCANNER CSV",
+        df.to_csv(
+            index=False
+        ).encode("utf-8-sig"),
         "nifty200_v33_results.csv",
         "text/csv",
         use_container_width=True
     )
 
 
-# ==================================================
-# NSE AUTO DATA SECTION
-# ==================================================
+# ==========================================
+# NSE AUTO DATA ENGINE
+# ==========================================
 
 st.divider()
 
@@ -650,91 +300,116 @@ if st.button(
     try:
 
         with st.spinner(
-            "Connecting to NSE and downloading Bhavcopy..."
+            "Connecting to NSE and fetching Bhavcopy..."
         ):
 
-            nse_raw, source_url = fetch_nse_data()
+            # Fetch official NSE data
+            nse_raw = fetch_latest_nse_bhavcopy()
 
+            # Load NIFTY 200 symbols
             symbols = load_symbols()
 
-            nse_filtered = filter_nse_stocks(
+            # Filter NIFTY 200
+            nse_filtered = filter_nifty200(
                 nse_raw,
                 symbols
             )
 
-            st.session_state["v33_nse_data"] = nse_filtered
+            st.session_state[
+                "v33_nse_data"
+            ] = nse_filtered
 
-            st.session_state["v33_nse_url"] = source_url
+            st.session_state[
+                "v33_nse_fetch_time"
+            ] = datetime.now(IST).strftime(
+                "%d-%m-%Y %H:%M:%S"
+            )
 
-            st.session_state["v33_nse_time"] = (
-                datetime.now(IST).strftime(
-                    "%d-%m-%Y %H:%M:%S"
-                )
+            st.session_state[
+                "v33_nse_source"
+            ] = nse_raw.attrs.get(
+                "source_url",
+                "NSE Official Reports"
             )
 
         st.success(
             f"NSE Data Loaded: {len(nse_filtered)} stocks"
         )
 
-    except Exception as e:
+    except Exception as error:
 
         st.error(
-            f"NSE Auto Fetch Failed: {e}"
+            f"NSE Auto Fetch Failed: {error}"
         )
 
         st.info(
-            "Use the manual NSE CSV upload below if "
-            "the NSE website blocks automatic access."
+            "NSE may block automated requests. "
+            "Try the Manual CSV Upload option below."
         )
 
 
-# ==================================================
-# MANUAL CSV FALLBACK
-# ==================================================
+# ==========================================
+# MANUAL NSE CSV FALLBACK
+# ==========================================
 
-st.subheader("📂 MANUAL NSE CSV FALLBACK")
+st.subheader("📂 MANUAL NSE CSV UPLOAD")
 
-uploaded = st.file_uploader(
-    "Upload NSE CM UDiFF CSV",
+uploaded_file = st.file_uploader(
+    "Upload NSE CM UDiFF CSV file",
     type=["csv"],
-    key="v33_manual_nse"
+    key="v33_nse_upload"
 )
 
-if uploaded is not None:
+if uploaded_file is not None:
 
     try:
 
-        manual = load_manual_nse(uploaded)
+        with st.spinner("Reading NSE CSV..."):
 
-        symbols = load_symbols()
+            raw_df = pd.read_csv(
+                uploaded_file,
+                low_memory=False
+            )
 
-        filtered = filter_nse_stocks(
-            manual,
-            symbols
-        )
+            normalized = normalize_bhavcopy(
+                raw_df
+            )
 
-        st.session_state["v33_nse_data"] = filtered
+            symbols = load_symbols()
 
-        st.session_state["v33_nse_time"] = (
-            datetime.now(IST).strftime(
+            filtered = filter_nifty200(
+                normalized,
+                symbols
+            )
+
+            st.session_state[
+                "v33_nse_data"
+            ] = filtered
+
+            st.session_state[
+                "v33_nse_fetch_time"
+            ] = datetime.now(IST).strftime(
                 "%d-%m-%Y %H:%M:%S"
             )
-        )
+
+            st.session_state[
+                "v33_nse_source"
+            ] = "Manual CSV Upload"
 
         st.success(
             f"Manual NSE data loaded: {len(filtered)} stocks"
         )
 
-    except Exception as e:
+    except Exception as error:
 
         st.error(
-            f"CSV Error: {e}"
+            f"CSV Processing Error: {error}"
         )
 
 
-# ==================================================
+# ==========================================
 # NSE DATA DISPLAY
-# ==================================================
+# ==========================================
 
 if "v33_nse_data" in st.session_state:
 
@@ -744,18 +419,26 @@ if "v33_nse_data" in st.session_state:
 
     st.divider()
 
-    st.subheader("📄 NSE DAILY BHAVCOPY")
+    st.header("📄 NSE DAILY BHAVCOPY")
 
     st.metric(
-        "NSE NIFTY 200 MATCHED STOCKS",
+        "NIFTY 200 NSE MATCHED STOCKS",
         len(nse_df)
     )
 
     st.write(
         "Fetch Time:",
         st.session_state.get(
-            "v33_nse_time",
+            "v33_nse_fetch_time",
             "Unavailable"
+        )
+    )
+
+    st.write(
+        "Source:",
+        st.session_state.get(
+            "v33_nse_source",
+            "NSE"
         )
     )
 
@@ -765,61 +448,99 @@ if "v33_nse_data" in st.session_state:
         hide_index=True
     )
 
+    st.download_button(
+        "⬇️ DOWNLOAD NSE DATA CSV",
+        nse_df.to_csv(
+            index=False
+        ).encode("utf-8-sig"),
+        "nifty200_nse_bhavcopy.csv",
+        "text/csv",
+        use_container_width=True
+    )
+
     st.markdown(
         "[Open NSE Official Reports](https://www.nseindia.com/all-reports)"
     )
 
-    # ==========================================
-    # YAHOO VS NSE COMPARISON
-    # ==========================================
 
-    if "v33_results" in st.session_state:
+# ==========================================
+# YAHOO VS NSE REFERENCE COMPARISON
+# ==========================================
 
-        comparison = compare_yahoo_nse(
-            st.session_state["v33_results"],
-            nse_df
+if (
+    "v33_results" in st.session_state
+    and "v33_nse_data" in st.session_state
+):
+
+    yahoo_df = st.session_state[
+        "v33_results"
+    ].copy()
+
+    nse_df = st.session_state[
+        "v33_nse_data"
+    ].copy()
+
+    st.divider()
+
+    st.header(
+        "📊 YAHOO vs NSE DAILY REFERENCE"
+    )
+
+    if "Price" not in yahoo_df.columns:
+
+        st.warning(
+            "Yahoo scanner result has no Price column. "
+            "Comparison is unavailable."
         )
 
-        st.divider()
+    else:
 
-        st.subheader(
-            "📊 YAHOO vs NSE DAILY REFERENCE"
-        )
+        try:
 
-        matched = int(
-            comparison["NSE Match"].sum()
-        )
+            comparison = compare_nse_yahoo(
+                yahoo_df,
+                nse_df
+            )
 
-        unmatched = (
-            len(comparison) - matched
-        )
+            matched = int(
+                comparison["NSE Match"].sum()
+            )
 
-        a, b = st.columns(2)
+            unmatched = (
+                len(comparison) - matched
+            )
 
-        a.metric("NSE MATCHED", matched)
+            a, b = st.columns(2)
 
-        b.metric("NOT MATCHED", unmatched)
+            a.metric("NSE MATCHED", matched)
+            b.metric("NOT MATCHED", unmatched)
 
-        st.dataframe(
-            comparison,
-            use_container_width=True,
-            hide_index=True
-        )
+            st.dataframe(
+                comparison,
+                use_container_width=True,
+                hide_index=True
+            )
 
-        st.download_button(
-            "⬇️ DOWNLOAD NSE VALIDATION CSV",
-            comparison.to_csv(
-                index=False
-            ).encode("utf-8-sig"),
-            "nse_v33_validation.csv",
-            "text/csv",
-            use_container_width=True
-        )
+            st.download_button(
+                "⬇️ DOWNLOAD VALIDATION CSV",
+                comparison.to_csv(
+                    index=False
+                ).encode("utf-8-sig"),
+                "nse_yahoo_v33_validation.csv",
+                "text/csv",
+                use_container_width=True
+            )
+
+        except Exception as error:
+
+            st.error(
+                f"Comparison Error: {error}"
+            )
 
 
-# ==================================================
+# ==========================================
 # FOOTER
-# ==================================================
+# ==========================================
 
 st.divider()
 
@@ -829,11 +550,12 @@ st.caption(
 )
 
 st.caption(
-    "NSE daily closing prices are reference data. "
-    "They are not intraday live-price validation."
+    "NSE Daily Close and Yahoo Intraday Price "
+    "are different time references. "
+    "Do not treat this comparison as live-price validation."
 )
 
 st.caption(
     "Technical screening only. "
     "Signals are not guaranteed trading recommendations."
-)
+    )
