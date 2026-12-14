@@ -1,591 +1,515 @@
-
 import streamlit as st
 import pandas as pd
 import requests
-import yfinance as yf
 
 from io import StringIO
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
-from ai_quality_engine import confirm_signal
+from scanner_engine import scan_stock
 
 
 # ==========================================
-# NIFTY 200 AI SCANNER V2.7
-# AI QUALITY + MULTI TIMEFRAME
+# APP CONFIG
 # ==========================================
 
-st.set_page_config(
-    page_title="NIFTY 200 AI Scanner V2.7",
-    page_icon="📈",
-    layout="wide"
-)
-
-st.title("📈 NIFTY 200 AI SCANNER V2.7")
-
-st.caption(
-    "3M + 5M | AI Quality Filter | EMA | VWAP | RSI | "
-    "Relative Volume | Breakout + Retest | FVG"
-)
+IST = ZoneInfo("Asia/Kolkata")
 
 NIFTY200_URL = (
     "https://www.niftyindices.com/IndexConstituent/"
     "ind_nifty200list.csv"
 )
 
-REQUIRED = ["Open", "High", "Low", "Close", "Volume"]
+st.set_page_config(
+    page_title="NSE TOP 200 AI SCANNER V3.1",
+    page_icon="📈",
+    layout="wide"
+)
 
 
 # ==========================================
-# STOCK LOADER
+# DASHBOARD HEADER
+# ==========================================
+
+st.title("📈 NSE TOP 200 AI SCANNER V3.1")
+
+st.caption(
+    "5 MIN | EMA 9/21 | VWAP | RSI | "
+    "RELATIVE VOLUME | DATA FRESHNESS ENGINE"
+)
+
+
+# ==========================================
+# LOAD NIFTY 200
 # ==========================================
 
 @st.cache_data(ttl=86400, show_spinner=False)
-def load_nifty200_symbols():
+def load_symbols():
 
     headers = {
-        "User-Agent": "Mozilla/5.0",
-        "Accept": "text/csv,*/*"
+        "User-Agent": "Mozilla/5.0"
     }
 
     response = requests.get(
         NIFTY200_URL,
         headers=headers,
-        timeout=25
+        timeout=20
     )
 
     response.raise_for_status()
 
-    df = pd.read_csv(StringIO(response.text))
+    data = pd.read_csv(
+        StringIO(response.text)
+    )
 
-    if "Symbol" not in df.columns:
-        raise ValueError("Symbol column missing")
+    symbol_col = next(
+        (
+            col for col in data.columns
+            if "symbol" in col.lower()
+        ),
+        None
+    )
 
-    return sorted(
-        df["Symbol"]
+    if symbol_col is None:
+
+        raise ValueError(
+            "NIFTY 200 Symbol column not found"
+        )
+
+    return (
+        data[symbol_col]
         .dropna()
         .astype(str)
-        .str.strip()
         .unique()
         .tolist()
     )
 
 
 # ==========================================
-# YAHOO DATA NORMALIZATION
+# DATA SOURCE INFORMATION
 # ==========================================
 
-def normalise_yfinance_columns(df):
-
-    if df is None or df.empty:
-        return pd.DataFrame()
-
-    data = df.copy()
-
-    if isinstance(data.columns, pd.MultiIndex):
-
-        matched = False
-
-        for level in range(data.columns.nlevels):
-
-            values = set(
-                data.columns.get_level_values(level)
-            )
-
-            if set(REQUIRED).issubset(values):
-
-                data.columns = (
-                    data.columns.get_level_values(level)
-                )
-
-                matched = True
-                break
-
-        if not matched:
-            return pd.DataFrame()
-
-    data = data.loc[
-        :, ~data.columns.duplicated()
-    ]
-
-    if not set(REQUIRED).issubset(data.columns):
-        return pd.DataFrame()
-
-    data = data[REQUIRED].copy()
-
-    for col in REQUIRED:
-        data[col] = pd.to_numeric(
-            data[col], errors="coerce"
-        )
-
-    data = data.dropna(subset=REQUIRED)
-
-    data = data[
-        (data["Close"] > 0) &
-        (data["High"] >= data["Low"])
-    ]
-
-    if not isinstance(data.index, pd.DatetimeIndex):
-        return pd.DataFrame()
-
-    return data.sort_index()
+st.info(
+    "Data Source: Yahoo Finance Free Data | "
+    "Not guaranteed real-time exchange feed. "
+    "FRESH status is based on candle timestamp."
+)
 
 
 # ==========================================
-# TIMEFRAME PREPARATION
+# CURRENT TIME
 # ==========================================
 
-def prepare_timeframe(raw, timeframe):
+current_time = datetime.now(IST)
 
-    data = normalise_yfinance_columns(raw)
-
-    if data.empty:
-        return pd.DataFrame()
-
-    rule = "3min" if timeframe == "3 Min" else "5min"
-
-    candles = data.resample(
-        rule,
-        label="right",
-        closed="right"
-    ).agg({
-        "Open": "first",
-        "High": "max",
-        "Low": "min",
-        "Close": "last",
-        "Volume": "sum"
-    }).dropna(subset=REQUIRED)
-
-    # Remove latest possibly forming candle
-    if len(candles) > 1:
-        candles = candles.iloc[:-1]
-
-    return candles
+st.write(
+    "🕒 Current IST Time:",
+    current_time.strftime("%d-%m-%Y %H:%M:%S")
+)
 
 
 # ==========================================
-# STOCK SCANNER
+# SCAN BUTTON
 # ==========================================
 
-def scan_stock(ticker):
-
-    stock = ticker.replace(".NS", "")
+if st.button(
+    "🔄 START NIFTY 200 SCAN",
+    type="primary",
+    use_container_width=True
+):
 
     try:
 
-        raw = yf.download(
-            ticker,
-            period="5d",
-            interval="1m",
-            progress=False,
-            auto_adjust=False,
-            threads=False,
-            prepost=False,
-            timeout=20
-        )
+        symbols = load_symbols()
 
-        if raw is None or raw.empty:
-
-            return {
-                "Stock": stock,
-                "Signal": "NO DATA",
-                "Data Status": "INVALID",
-                "Reason": "Yahoo Finance returned no data"
-            }
-
-        df3 = prepare_timeframe(raw, "3 Min")
-        df5 = prepare_timeframe(raw, "5 Min")
-
-        if len(df3) < 50 or len(df5) < 50:
-
-            return {
-                "Stock": stock,
-                "Signal": "INSUFFICIENT DATA",
-                "Data Status": "INVALID",
-                "3M Candles": len(df3),
-                "5M Candles": len(df5),
-                "Reason": "Need at least 50 completed candles"
-            }
-
-        result = confirm_signal(df3, df5)
-
-        signal = result.get("signal", "WAIT")
-        strength = result.get("strength", "NO TRADE")
-
-        return {
-
-            "Stock": stock,
-
-            "Signal": signal,
-
-            "Strength": strength,
-
-            "Direction": result.get(
-                "direction", "NEUTRAL"
-            ),
-
-            "Confidence": result.get(
-                "confidence", 0
-            ),
-
-            "Bull 3M Score": result.get(
-                "bullish_3m_score", 0
-            ),
-
-            "Bull 5M Score": result.get(
-                "bullish_5m_score", 0
-            ),
-
-            "Bear 3M Score": result.get(
-                "bearish_3m_score", 0
-            ),
-
-            "Bear 5M Score": result.get(
-                "bearish_5m_score", 0
-            ),
-
-            "Entry": result.get("entry"),
-
-            "Stop Loss": result.get("stop_loss"),
-
-            "Target 1": result.get("target_1"),
-
-            "Target 2": result.get("target_2"),
-
-            "Risk Reward": result.get("risk_reward"),
-
-            "Data Status": result.get(
-                "data_status", "UNKNOWN"
-            ),
-
-            "3M Candles": len(df3),
-
-            "5M Candles": len(df5),
-
-            "Reason": result.get("reason", "")
-
-        }
-
-    except Exception as exc:
-
-        return {
-            "Stock": stock,
-            "Signal": "ERROR",
-            "Data Status": "INVALID",
-            "Reason": str(exc)[:250]
-        }
-
-
-# ==========================================
-# LOAD STOCKS
-# ==========================================
-
-try:
-
-    symbols = load_nifty200_symbols()
-
-    tickers = [
-        symbol + ".NS"
-        for symbol in symbols
-    ]
-
-    st.success(
-        f"Successfully loaded {len(tickers)} NIFTY 200 stocks"
-    )
-
-except Exception as exc:
-
-    st.error(f"Stock Loader Error: {exc}")
-
-    tickers = []
-
-
-# ==========================================
-# DASHBOARD
-# ==========================================
-
-if tickers:
-
-    c1, c2, c3 = st.columns(3)
-
-    c1.metric(
-        "NIFTY 200 Stocks",
-        len(tickers)
-    )
-
-    c2.metric(
-        "Engine",
-        "V2.7 AI Quality"
-    )
-
-    c3.metric(
-        "Timeframes",
-        "3M + 5M"
-    )
-
-    with st.expander("View NIFTY 200 Stocks"):
-
-        st.dataframe(
-            pd.DataFrame({
-                "Stock": [
-                    x.replace(".NS", "")
-                    for x in tickers
-                ],
-                "Yahoo Symbol": tickers
-            }),
-            use_container_width=True,
-            hide_index=True
-        )
-
-    st.divider()
-
-    st.subheader("⚙️ Scanner Settings")
-
-    st.info(
-        "V2.7 checks 3M and 5M confirmation. "
-        "Strong BUY/SELL requires high scores and "
-        "Relative Volume confirmation."
-    )
-
-    workers = st.slider(
-        "Parallel Workers",
-        1,
-        8,
-        3,
-        help="Reduce workers if Yahoo Finance throttles requests."
-    )
-
-    # ======================================
-    # START SCANNER
-    # ======================================
-
-    if st.button(
-        "🚀 START V2.7 AI QUALITY SCANNER",
-        type="primary",
-        use_container_width=True
-    ):
-
-        rows = []
+        results = []
 
         progress = st.progress(0)
 
-        status = st.empty()
+        status_text = st.empty()
+
+        total = len(symbols)
+
+        # ==================================
+        # MULTITHREAD SCANNING
+        # ==================================
 
         with ThreadPoolExecutor(
-            max_workers=workers
+            max_workers=5
         ) as executor:
 
             futures = {
-                executor.submit(scan_stock, ticker): ticker
-                for ticker in tickers
+                executor.submit(scan_stock, symbol): symbol
+                for symbol in symbols
             }
 
-            total = len(futures)
-
-            for completed, future in enumerate(
+            for i, future in enumerate(
                 as_completed(futures),
                 start=1
             ):
 
                 try:
-                    rows.append(future.result())
 
-                except Exception as exc:
+                    result = future.result()
 
-                    ticker = futures[future]
+                except Exception as error:
 
-                    rows.append({
-                        "Stock": ticker.replace(".NS", ""),
-                        "Signal": "ERROR",
-                        "Data Status": "INVALID",
-                        "Reason": str(exc)[:250]
-                    })
+                    result = {
+                        "Stock": futures[future],
+                        "Signal": "WAIT",
+                        "Original Signal": "WAIT",
+                        "Data Status": "STALE",
+                        "Reason": str(error)[:180]
+                    }
+
+                results.append(result)
 
                 progress.progress(
-                    completed / total
+                    i / total
                 )
 
-                status.text(
-                    f"Scanning {completed}/{total}"
+                status_text.write(
+                    f"Scanning {i}/{total}: "
+                    f"{futures[future]}"
                 )
 
-        results_df = pd.DataFrame(rows)
+        # ==================================
+        # DATAFRAME
+        # ==================================
 
-        st.session_state["v27_results"] = results_df
+        result_df = pd.DataFrame(results)
 
-        progress.empty()
-        status.empty()
+        # Ensure all required columns exist
+        required_columns = [
+            "Signal",
+            "Original Signal",
+            "Data Status",
+            "BUY Score",
+            "SELL Score"
+        ]
 
-        st.success(
-            "V2.7 Scanner Completed Successfully!"
+        for col in required_columns:
+
+            if col not in result_df.columns:
+
+                if col == "Data Status":
+                    result_df[col] = "STALE"
+
+                elif col in ["BUY Score", "SELL Score"]:
+                    result_df[col] = 0
+
+                else:
+                    result_df[col] = "WAIT"
+
+        # ==================================
+        # SORT RESULTS
+        # ==================================
+
+        result_df = result_df.sort_values(
+            by=["Signal", "BUY Score"],
+            ascending=[True, False]
+        )
+
+        st.session_state["v31_results"] = result_df
+
+        status_text.success(
+            f"Scan completed! {len(result_df)} stocks processed."
+        )
+
+    except Exception as error:
+
+        st.error(
+            f"Scanner Error: {error}"
         )
 
 
-    # ======================================
-    # RESULTS
-    # ======================================
+# ==========================================
+# DISPLAY RESULTS
+# ==========================================
 
-    if "v27_results" in st.session_state:
+if "v31_results" in st.session_state:
 
-        results_df = st.session_state[
-            "v27_results"
-        ].copy()
+    df = st.session_state["v31_results"].copy()
 
-        st.divider()
+    total = len(df)
 
-        st.subheader("📊 V2.7 AI Scanner Results")
+    fresh = int(
+        (df["Data Status"] == "FRESH").sum()
+    )
 
-        counts = results_df["Signal"].value_counts()
+    delayed = int(
+        (df["Data Status"] == "DELAYED").sum()
+    )
 
-        strong_buy = (
-            (results_df["Strength"] == "STRONG BUY").sum()
-            if "Strength" in results_df else 0
-        )
+    stale = int(
+        (df["Data Status"] == "STALE").sum()
+    )
 
-        strong_sell = (
-            (results_df["Strength"] == "STRONG SELL").sum()
-            if "Strength" in results_df else 0
-        )
+    closed = int(
+        (df["Data Status"] == "MARKET CLOSED").sum()
+    )
 
-        buy = int(counts.get("BUY", 0))
-        sell = int(counts.get("SELL", 0))
-        wait = int(counts.get("WAIT", 0))
+    buy_count = int(
+        (df["Signal"] == "BUY").sum()
+    )
 
-        errors = int(
-            results_df["Signal"].isin([
-                "NO DATA",
-                "INSUFFICIENT DATA",
-                "ERROR"
-            ]).sum()
-        )
+    sell_count = int(
+        (df["Signal"] == "SELL").sum()
+    )
 
-        # TOP METRICS
+    wait_count = int(
+        (df["Signal"] == "WAIT").sum()
+    )
 
-        a, b, c = st.columns(3)
+    # ==================================
+    # SUMMARY METRICS
+    # ==================================
 
-        a.metric("Strong BUY", strong_buy)
-        b.metric("Strong SELL", strong_sell)
-        c.metric("Normal BUY", buy - strong_buy)
+    st.subheader("📊 SCANNER SUMMARY")
 
-        d, e, f = st.columns(3)
+    c1, c2, c3 = st.columns(3)
 
-        d.metric("Normal SELL", sell - strong_sell)
-        e.metric("WAIT", wait)
-        f.metric("Data Errors", errors)
+    c1.metric(
+        "TOTAL STOCKS",
+        total
+    )
 
-        st.divider()
+    c2.metric(
+        "FRESH DATA",
+        fresh
+    )
 
-        # FILTER
+    c3.metric(
+        "DELAYED DATA",
+        delayed
+    )
 
-        choice = st.selectbox(
-            "Filter Scanner Results",
+    c4, c5, c6 = st.columns(3)
+
+    c4.metric(
+        "STALE DATA",
+        stale
+    )
+
+    c5.metric(
+        "BUY SIGNALS",
+        buy_count
+    )
+
+    c6.metric(
+        "SELL SIGNALS",
+        sell_count
+    )
+
+    st.caption(
+        f"WAIT: {wait_count} | "
+        f"MARKET CLOSED: {closed}"
+    )
+
+    # ==================================
+    # SIGNAL DISTRIBUTION
+    # ==================================
+
+    st.divider()
+
+    st.subheader("🎯 SIGNAL DISTRIBUTION")
+
+    signal_data = pd.DataFrame({
+        "Signal": ["BUY", "SELL", "WAIT"],
+        "Count": [
+            buy_count,
+            sell_count,
+            wait_count
+        ]
+    })
+
+    st.bar_chart(
+        signal_data.set_index("Signal")
+    )
+
+    # ==================================
+    # FILTER
+    # ==================================
+
+    st.divider()
+
+    st.subheader("🔍 STOCK FILTER")
+
+    f1, f2 = st.columns(2)
+
+    with f1:
+
+        selected_status = st.selectbox(
+            "Data Status",
             [
-                "All",
-                "STRONG BUY",
-                "STRONG SELL",
-                "BUY",
-                "SELL",
-                "WAIT",
-                "Data Errors"
+                "ALL",
+                "FRESH",
+                "DELAYED",
+                "STALE",
+                "MARKET CLOSED"
             ]
         )
 
-        if choice == "STRONG BUY":
+    with f2:
 
-            view = results_df[
-                results_df["Strength"] == "STRONG BUY"
-            ]
+        selected_signals = st.multiselect(
+            "Trading Signal",
+            ["BUY", "SELL", "WAIT"],
+            default=["BUY", "SELL", "WAIT"]
+        )
 
-        elif choice == "STRONG SELL":
+    view = df.copy()
 
-            view = results_df[
-                results_df["Strength"] == "STRONG SELL"
-            ]
+    if selected_status != "ALL":
 
-        elif choice in ["BUY", "SELL", "WAIT"]:
+        view = view[
+            view["Data Status"] == selected_status
+        ]
 
-            view = results_df[
-                results_df["Signal"] == choice
-            ]
+    view = view[
+        view["Signal"].isin(selected_signals)
+    ]
 
-        elif choice == "Data Errors":
+    # ==================================
+    # RESULT TABLE
+    # ==================================
 
-            view = results_df[
-                results_df["Signal"].isin([
-                    "NO DATA",
-                    "INSUFFICIENT DATA",
-                    "ERROR"
-                ])
-            ]
+    st.subheader("📋 STOCK SCAN RESULTS")
 
-        else:
+    preferred_columns = [
 
-            view = results_df
+        "Stock",
+        "Signal",
+        "Original Signal",
+        "Price",
+        "EMA9",
+        "EMA21",
+        "EMA Cross",
+        "VWAP",
+        "VWAP Status",
+        "RSI",
+        "Relative Volume",
+        "Volume Confirm",
+        "BUY Score",
+        "SELL Score",
+        "Last Candle Time",
+        "Data Fetched At",
+        "Data Age (Min)",
+        "Data Status",
+        "Reason"
 
-        if "Confidence" in view.columns:
+    ]
 
-            view = view.sort_values(
-                "Confidence",
-                ascending=False
-            )
+    available_columns = [
+        col for col in preferred_columns
+        if col in view.columns
+    ]
+
+    st.dataframe(
+        view[available_columns],
+        use_container_width=True,
+        hide_index=True
+    )
+
+    st.caption(
+        f"Showing {len(view)} stocks"
+    )
+
+    # ==================================
+    # BUY STOCKS
+    # ==================================
+
+    st.divider()
+
+    st.subheader("🟢 FRESH BUY STOCKS")
+
+    buy_stocks = df[
+        df["Signal"] == "BUY"
+    ].copy()
+
+    if not buy_stocks.empty:
 
         st.dataframe(
-            view,
+            buy_stocks[available_columns]
+            if all(c in buy_stocks.columns for c in available_columns)
+            else buy_stocks,
             use_container_width=True,
             hide_index=True
         )
 
-        # ==================================
-        # DATA QUALITY
-        # ==================================
+    else:
 
-        st.divider()
-
-        st.subheader("🔍 Data Quality Report")
-
-        if "Data Status" in results_df.columns:
-
-            valid = int(
-                (results_df["Data Status"] == "OK").sum()
-            )
-
-            invalid = int(
-                (results_df["Data Status"] != "OK").sum()
-            )
-
-            q1, q2, q3 = st.columns(3)
-
-            q1.metric("Valid Data", valid)
-            q2.metric("Invalid Data", invalid)
-            q3.metric(
-                "Total Scanned",
-                len(results_df)
-            )
-
-        # ==================================
-        # CSV DOWNLOAD
-        # ==================================
-
-        st.divider()
-
-        st.download_button(
-            "📥 Download V2.7 Scanner CSV",
-
-            data=results_df.to_csv(
-                index=False
-            ).encode("utf-8"),
-
-            file_name="nifty200_v27_scanner_results.csv",
-
-            mime="text/csv",
-
-            use_container_width=True
+        st.warning(
+            "No Fresh BUY signals available."
         )
 
-else:
+    # ==================================
+    # SELL STOCKS
+    # ==================================
 
-    st.warning(
-        "NIFTY 200 stock list unavailable. "
-        "Please check stock loader."
+    st.subheader("🔴 FRESH SELL STOCKS")
+
+    sell_stocks = df[
+        df["Signal"] == "SELL"
+    ].copy()
+
+    if not sell_stocks.empty:
+
+        st.dataframe(
+            sell_stocks,
+            use_container_width=True,
+            hide_index=True
         )
-    
+
+    else:
+
+        st.info(
+            "No Fresh SELL signals available."
+        )
+
+    # ==================================
+    # DOWNLOAD CSV
+    # ==================================
+
+    st.divider()
+
+    csv_data = df.to_csv(
+        index=False
+    ).encode("utf-8-sig")
+
+    st.download_button(
+        label="⬇️ DOWNLOAD V3.1 CSV",
+        data=csv_data,
+        file_name="nifty200_v31_results.csv",
+        mime="text/csv",
+        use_container_width=True
+    )
+
+
+# ==========================================
+# DATA FRESHNESS RULES
+# ==========================================
+
+st.divider()
+
+st.subheader("🛡️ DATA FRESHNESS ENGINE")
+
+st.markdown("""
+| Data Status | Condition | Final Signal |
+|---|---|---|
+| FRESH | 0–10 minutes | BUY / SELL allowed |
+| DELAYED | 10–30 minutes | WAIT |
+| STALE | Above 30 minutes | WAIT |
+| MARKET CLOSED | Market closed | WAIT |
+
+**Option B:** All stocks remain visible.
+Original Signal is retained for analysis.
+Only FRESH data can produce an actionable signal.
+""")
+
+st.caption(
+    "NIFTY 200 AI SCANNER V3.1 | "
+    "Yahoo Finance Free Data | "
+    "Not investment advice"
+    )
