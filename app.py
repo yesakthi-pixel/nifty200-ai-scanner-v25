@@ -9,6 +9,11 @@ from zoneinfo import ZoneInfo
 
 from scanner_engine import scan_stock
 
+from nse_data import (
+    load_nse_bhavcopy,
+    compare_nse_yahoo
+)
+
 
 # ==========================================
 # APP CONFIG
@@ -22,7 +27,7 @@ NIFTY200_URL = (
 )
 
 st.set_page_config(
-    page_title="NSE TOP 200 AI SCANNER V3.1",
+    page_title="NSE TOP 200 AI SCANNER V3.2",
     page_icon="📈",
     layout="wide"
 )
@@ -32,16 +37,22 @@ st.set_page_config(
 # DASHBOARD HEADER
 # ==========================================
 
-st.title("📈 NSE TOP 200 AI SCANNER V3.1")
+st.title("📈 NSE TOP 200 AI SCANNER V3.2")
 
 st.caption(
-    "5 MIN | EMA 9/21 | VWAP | RSI | "
-    "RELATIVE VOLUME | DATA FRESHNESS ENGINE"
+    "NIFTY 200 | 5 MIN | EMA 9/21 | VWAP | RSI | "
+    "RELATIVE VOLUME | NSE DATA VALIDATION"
+)
+
+st.info(
+    "Yahoo Finance provides 5-minute market data. "
+    "NSE Bhavcopy provides daily reference data. "
+    "Yahoo data is not guaranteed real-time."
 )
 
 
 # ==========================================
-# LOAD NIFTY 200
+# LOAD NIFTY 200 STOCKS
 # ==========================================
 
 @st.cache_data(ttl=86400, show_spinner=False)
@@ -81,24 +92,14 @@ def load_symbols():
         data[symbol_col]
         .dropna()
         .astype(str)
+        .str.strip()
         .unique()
         .tolist()
     )
 
 
 # ==========================================
-# DATA SOURCE INFORMATION
-# ==========================================
-
-st.info(
-    "Data Source: Yahoo Finance Free Data | "
-    "Not guaranteed real-time exchange feed. "
-    "FRESH status is based on candle timestamp."
-)
-
-
-# ==========================================
-# CURRENT TIME
+# CURRENT IST TIME
 # ==========================================
 
 current_time = datetime.now(IST)
@@ -110,26 +111,67 @@ st.write(
 
 
 # ==========================================
-# SCAN BUTTON
+# SCAN CONTROLS
 # ==========================================
 
-if st.button(
-    "🔄 START NIFTY 200 SCAN",
-    type="primary",
-    use_container_width=True
-):
+st.divider()
+
+st.subheader("🔍 NIFTY 200 SCANNER")
+
+c1, c2 = st.columns(2)
+
+with c1:
+
+    run_scan = st.button(
+        "🔄 START NIFTY 200 SCAN",
+        type="primary",
+        use_container_width=True
+    )
+
+with c2:
+
+    clear_results = st.button(
+        "🗑️ CLEAR RESULTS",
+        use_container_width=True
+    )
+
+
+if clear_results:
+
+    st.session_state.pop(
+        "v32_results",
+        None
+    )
+
+    st.session_state.pop(
+        "v31_results",
+        None
+    )
+
+    st.rerun()
+
+
+# ==========================================
+# RUN SCANNER
+# ==========================================
+
+if run_scan:
 
     try:
 
-        symbols = load_symbols()
+        with st.spinner(
+            "Loading NIFTY 200 stocks..."
+        ):
+
+            symbols = load_symbols()
 
         results = []
+
+        total = len(symbols)
 
         progress = st.progress(0)
 
         status_text = st.empty()
-
-        total = len(symbols)
 
         # ==================================
         # MULTITHREAD SCANNING
@@ -140,7 +182,11 @@ if st.button(
         ) as executor:
 
             futures = {
-                executor.submit(scan_stock, symbol): symbol
+                executor.submit(
+                    scan_stock,
+                    symbol
+                ): symbol
+
                 for symbol in symbols
             }
 
@@ -149,18 +195,32 @@ if st.button(
                 start=1
             ):
 
+                symbol = futures[future]
+
                 try:
 
                     result = future.result()
 
+                    if not isinstance(result, dict):
+
+                        raise ValueError(
+                            "Invalid scanner result"
+                        )
+
                 except Exception as error:
 
                     result = {
-                        "Stock": futures[future],
+
+                        "Stock": symbol,
+
                         "Signal": "WAIT",
+
                         "Original Signal": "WAIT",
+
                         "Data Status": "STALE",
+
                         "Reason": str(error)[:180]
+
                     }
 
                 results.append(result)
@@ -170,48 +230,81 @@ if st.button(
                 )
 
                 status_text.write(
-                    f"Scanning {i}/{total}: "
-                    f"{futures[future]}"
+                    f"Scanning {i}/{total}: {symbol}"
                 )
 
         # ==================================
-        # DATAFRAME
+        # RESULT DATAFRAME
         # ==================================
 
         result_df = pd.DataFrame(results)
 
-        # Ensure all required columns exist
-        required_columns = [
-            "Signal",
-            "Original Signal",
-            "Data Status",
-            "BUY Score",
-            "SELL Score"
-        ]
+        required_defaults = {
 
-        for col in required_columns:
+            "Stock": "",
+
+            "Signal": "WAIT",
+
+            "Original Signal": "WAIT",
+
+            "Data Status": "STALE",
+
+            "BUY Score": 0,
+
+            "SELL Score": 0,
+
+            "Reason": ""
+
+        }
+
+        for col, default in required_defaults.items():
 
             if col not in result_df.columns:
 
-                if col == "Data Status":
-                    result_df[col] = "STALE"
+                result_df[col] = default
 
-                elif col in ["BUY Score", "SELL Score"]:
-                    result_df[col] = 0
+        result_df["BUY Score"] = pd.to_numeric(
+            result_df["BUY Score"],
+            errors="coerce"
+        ).fillna(0)
 
-                else:
-                    result_df[col] = "WAIT"
+        result_df["SELL Score"] = pd.to_numeric(
+            result_df["SELL Score"],
+            errors="coerce"
+        ).fillna(0)
 
         # ==================================
         # SORT RESULTS
         # ==================================
 
-        result_df = result_df.sort_values(
-            by=["Signal", "BUY Score"],
-            ascending=[True, False]
+        signal_order = {
+            "BUY": 0,
+            "SELL": 1,
+            "WAIT": 2
+        }
+
+        result_df["_sort"] = (
+            result_df["Signal"]
+            .map(signal_order)
+            .fillna(3)
         )
 
+        result_df = (
+            result_df
+            .sort_values(
+                ["_sort", "BUY Score", "SELL Score"],
+                ascending=[True, False, False]
+            )
+            .drop(columns=["_sort"])
+            .reset_index(drop=True)
+        )
+
+        st.session_state["v32_results"] = result_df
+
+        # Retain compatibility with earlier session code
         st.session_state["v31_results"] = result_df
+
+        progress.progress(1.0)
 
         status_text.success(
             f"Scan completed! {len(result_df)} stocks processed."
@@ -225,12 +318,18 @@ if st.button(
 
 
 # ==========================================
-# DISPLAY RESULTS
+# DISPLAY SCANNER RESULTS
 # ==========================================
 
-if "v31_results" in st.session_state:
+if "v32_results" in st.session_state:
 
-    df = st.session_state["v31_results"].copy()
+    df = st.session_state[
+        "v32_results"
+    ].copy()
+
+    # ======================================
+    # SUMMARY COUNTS
+    # ======================================
 
     total = len(df)
 
@@ -262,9 +361,11 @@ if "v31_results" in st.session_state:
         (df["Signal"] == "WAIT").sum()
     )
 
-    # ==================================
-    # SUMMARY METRICS
-    # ==================================
+    # ======================================
+    # SUMMARY DASHBOARD
+    # ======================================
+
+    st.divider()
 
     st.subheader("📊 SCANNER SUMMARY")
 
@@ -307,30 +408,37 @@ if "v31_results" in st.session_state:
         f"MARKET CLOSED: {closed}"
     )
 
-    # ==================================
+    # ======================================
     # SIGNAL DISTRIBUTION
-    # ==================================
+    # ======================================
 
     st.divider()
 
     st.subheader("🎯 SIGNAL DISTRIBUTION")
 
     signal_data = pd.DataFrame({
-        "Signal": ["BUY", "SELL", "WAIT"],
+
+        "Signal": [
+            "BUY",
+            "SELL",
+            "WAIT"
+        ],
+
         "Count": [
             buy_count,
             sell_count,
             wait_count
         ]
+
     })
 
     st.bar_chart(
         signal_data.set_index("Signal")
     )
 
-    # ==================================
-    # FILTER
-    # ==================================
+    # ======================================
+    # STOCK FILTER
+    # ======================================
 
     st.divider()
 
@@ -342,6 +450,7 @@ if "v31_results" in st.session_state:
 
         selected_status = st.selectbox(
             "Data Status",
+
             [
                 "ALL",
                 "FRESH",
@@ -355,8 +464,18 @@ if "v31_results" in st.session_state:
 
         selected_signals = st.multiselect(
             "Trading Signal",
-            ["BUY", "SELL", "WAIT"],
-            default=["BUY", "SELL", "WAIT"]
+
+            [
+                "BUY",
+                "SELL",
+                "WAIT"
+            ],
+
+            default=[
+                "BUY",
+                "SELL",
+                "WAIT"
+            ]
         )
 
     view = df.copy()
@@ -371,32 +490,50 @@ if "v31_results" in st.session_state:
         view["Signal"].isin(selected_signals)
     ]
 
-    # ==================================
+    # ======================================
     # RESULT TABLE
-    # ==================================
+    # ======================================
 
     st.subheader("📋 STOCK SCAN RESULTS")
 
     preferred_columns = [
 
         "Stock",
+
         "Signal",
+
         "Original Signal",
+
         "Price",
+
         "EMA9",
+
         "EMA21",
+
         "EMA Cross",
+
         "VWAP",
+
         "VWAP Status",
+
         "RSI",
+
         "Relative Volume",
+
         "Volume Confirm",
+
         "BUY Score",
+
         "SELL Score",
+
         "Last Candle Time",
+
         "Data Fetched At",
+
         "Data Age (Min)",
+
         "Data Status",
+
         "Reason"
 
     ]
@@ -416,9 +553,9 @@ if "v31_results" in st.session_state:
         f"Showing {len(view)} stocks"
     )
 
-    # ==================================
-    # BUY STOCKS
-    # ==================================
+    # ======================================
+    # FRESH BUY STOCKS
+    # ======================================
 
     st.divider()
 
@@ -430,23 +567,26 @@ if "v31_results" in st.session_state:
 
     if not buy_stocks.empty:
 
+        buy_columns = [
+            col for col in preferred_columns
+            if col in buy_stocks.columns
+        ]
+
         st.dataframe(
-            buy_stocks[available_columns]
-            if all(c in buy_stocks.columns for c in available_columns)
-            else buy_stocks,
+            buy_stocks[buy_columns],
             use_container_width=True,
             hide_index=True
         )
 
     else:
 
-        st.warning(
+        st.info(
             "No Fresh BUY signals available."
         )
 
-    # ==================================
-    # SELL STOCKS
-    # ==================================
+    # ======================================
+    # FRESH SELL STOCKS
+    # ======================================
 
     st.subheader("🔴 FRESH SELL STOCKS")
 
@@ -468,9 +608,9 @@ if "v31_results" in st.session_state:
             "No Fresh SELL signals available."
         )
 
-    # ==================================
-    # DOWNLOAD CSV
-    # ==================================
+    # ======================================
+    # DOWNLOAD SCANNER CSV
+    # ======================================
 
     st.divider()
 
@@ -479,11 +619,17 @@ if "v31_results" in st.session_state:
     ).encode("utf-8-sig")
 
     st.download_button(
-        label="⬇️ DOWNLOAD V3.1 CSV",
+
+        label="⬇️ DOWNLOAD V3.2 SCANNER CSV",
+
         data=csv_data,
-        file_name="nifty200_v31_results.csv",
+
+        file_name="nifty200_v32_results.csv",
+
         mime="text/csv",
+
         use_container_width=True
+
     )
 
 
@@ -503,13 +649,161 @@ st.markdown("""
 | STALE | Above 30 minutes | WAIT |
 | MARKET CLOSED | Market closed | WAIT |
 
-**Option B:** All stocks remain visible.
-Original Signal is retained for analysis.
-Only FRESH data can produce an actionable signal.
+- All stocks remain visible.
+- Original Signal is retained.
+- Only FRESH data can produce an actionable signal.
 """)
 
+
+# ==========================================
+# NSE BHAVCOPY INTEGRATION
+# ==========================================
+
+st.divider()
+
+st.title("🇮🇳 NSE DATA INTEGRATION")
+
 st.caption(
-    "NIFTY 200 AI SCANNER V3.1 | "
-    "Yahoo Finance Free Data | "
-    "Not investment advice"
+    "NSE Official Bhavcopy CSV + Yahoo Finance Comparison"
+)
+
+uploaded_file = st.file_uploader(
+
+    "📂 Upload NSE Bhavcopy CSV",
+
+    type=["csv"],
+
+    key="nse_bhavcopy"
+
+)
+
+
+if uploaded_file is not None:
+
+    try:
+
+        # ==================================
+        # LOAD NSE DATA
+        # ==================================
+
+        nse_df = load_nse_bhavcopy(
+            uploaded_file
+        )
+
+        st.success(
+            f"NSE Data Loaded Successfully: {len(nse_df)} rows"
+        )
+
+        st.subheader("📄 NSE BHAVCOPY DATA")
+
+        st.dataframe(
+            nse_df,
+            use_container_width=True,
+            hide_index=True
+        )
+
+        # ==================================
+        # YAHOO VS NSE
+        # ==================================
+
+        if "v32_results" in st.session_state:
+
+            yahoo_df = st.session_state[
+                "v32_results"
+            ].copy()
+
+            comparison = compare_nse_yahoo(
+                yahoo_df,
+                nse_df
+            )
+
+            if comparison is not None:
+
+                st.divider()
+
+                st.subheader(
+                    "📊 YAHOO vs NSE COMPARISON"
+                )
+
+                matched = int(
+                    comparison["NSE Match"].sum()
+                )
+
+                unmatched = (
+                    len(comparison) - matched
+                )
+
+                c1, c2 = st.columns(2)
+
+                c1.metric(
+                    "NSE MATCHED",
+                    matched
+                )
+
+                c2.metric(
+                    "NOT MATCHED",
+                    unmatched
+                )
+
+                st.dataframe(
+                    comparison,
+                    use_container_width=True,
+                    hide_index=True
+                )
+
+                # ==================================
+                # DOWNLOAD COMPARISON CSV
+                # ==================================
+
+                comparison_csv = comparison.to_csv(
+                    index=False
+                ).encode("utf-8-sig")
+
+                st.download_button(
+
+                    label="⬇️ DOWNLOAD NSE COMPARISON CSV",
+
+                    data=comparison_csv,
+
+                    file_name="nse_yahoo_comparison.csv",
+
+                    mime="text/csv",
+
+                    use_container_width=True
+
+                )
+
+        else:
+
+            st.warning(
+                "முதலில் NIFTY 200 Scanner இயக்கவும்."
+            )
+
+    except Exception as error:
+
+        st.error(
+            f"NSE Integration Error: {error}"
+        )
+
+
+# ==========================================
+# FOOTER
+# ==========================================
+
+st.divider()
+
+st.caption(
+    "NIFTY 200 AI SCANNER V3.2 | "
+    "Yahoo Finance + NSE Bhavcopy | "
+    "Free Data Edition"
+)
+
+st.caption(
+    "NSE daily Bhavcopy is reference data, "
+    "not a real-time 5-minute market feed."
+)
+
+st.caption(
+    "Scanner signals are technical screening outputs, "
+    "not guaranteed trading recommendations."
     )
